@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "68877147868",
+    "project_id": "app-radio-emisoras",
+    "storage_bucket": "app-radio-emisoras.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:68877147868:android:e709b152ac5bab57d35e19",
+        "android_client_info": {
+          "package_name": "com.ilmer.beam"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "68877147868-lell1078al5amjt9q2392r8dhekbroti.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCmApwNSTsZZv77AJSz5tFw_7Kq8atVh-Q"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "68877147868-lell1078al5amjt9q2392r8dhekbroti.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

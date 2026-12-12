@@ -76,4 +76,7 @@ dependencies {
     // Herramientas de debug para Compose
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    implementation("androidx.media3:media3-session:1.4.1")
+    implementation("com.google.guava:guava:33.3.1-android")
 }

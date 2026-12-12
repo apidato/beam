@@ -1,9 +1,12 @@
 package com.ilmer.beam
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -13,12 +16,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,6 +73,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -82,13 +89,19 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.atan
@@ -96,6 +109,7 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.tan
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -132,7 +146,8 @@ private val BeamBlueScheme = darkColorScheme(
 
 private enum class BeamTab {
     FAVORITOS,
-    BUSCAR
+    BUSCAR,
+    ESTADISTICAS
 }
 
 data class Emisora(
@@ -147,6 +162,22 @@ data class Emisora(
     val genero: String = "",
     val latitud: Double? = null,
     val longitud: Double? = null
+)
+
+private data class EmisoraStatItem(
+    val emisora: Emisora,
+    val segundos: Long
+)
+
+private data class EtiquetaStatItem(
+    val etiqueta: String,
+    val segundos: Long
+)
+
+private data class DiaStatItem(
+    val fechaIso: String,
+    val etiquetaCorta: String,
+    val segundos: Long
 )
 
 private val faviconCache = ConcurrentHashMap<String, Bitmap>()
@@ -200,6 +231,79 @@ private fun extraerDialEmisora(emisora: Emisora?): String? {
     }
 
     return null
+}
+
+private fun formatearDuracionHms(segundosTotales: Long): String {
+    val total = segundosTotales.coerceAtLeast(0L)
+    if (total == 0L) return "0s"
+    val horas = total / 3600L
+    val minutos = (total % 3600L) / 60L
+    val segundos = total % 60L
+    return when {
+        horas > 0L -> "${horas}h ${minutos}m ${segundos}s"
+        minutos > 0L -> "${minutos}m ${segundos}s"
+        else -> "${segundos}s"
+    }
+}
+
+private fun fechaHoyIso(): String {
+    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    return fmt.format(Date())
+}
+
+private fun ultimos7Dias(mapaDias: Map<String, Long>): List<DiaStatItem> {
+    val fmtIso = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    val fmtDia = SimpleDateFormat("EEE", Locale.forLanguageTag("es"))
+    val cal = Calendar.getInstance()
+    val items = ArrayList<DiaStatItem>(7)
+    for (offset in -6..0) {
+        val c = cal.clone() as Calendar
+        c.add(Calendar.DAY_OF_YEAR, offset)
+        val iso = fmtIso.format(c.time)
+        val etiqueta = fmtDia.format(c.time).replace(".", "").take(3).replaceFirstChar { it.uppercase() }
+        items.add(
+            DiaStatItem(
+                fechaIso = iso,
+                etiquetaCorta = etiqueta,
+                segundos = mapaDias[iso] ?: 0L
+            )
+        )
+    }
+    return items
+}
+
+private fun validarNuevaContrasena(password: String, confirmPassword: String): String? {
+    if (password.length < 8) return "8+ chars"
+    if (!password.any { it.isUpperCase() }) return "A-Z"
+    if (!password.any { it.isLowerCase() }) return "a-z"
+    if (!password.any { it.isDigit() }) return "0-9"
+    if (password != confirmPassword) return "!="
+    return null
+}
+
+private fun acumularSegundoEnMapa(
+    origen: Map<String, Long>,
+    clave: String,
+    deltaSegundos: Long
+): Map<String, Long> {
+    if (clave.isBlank() || deltaSegundos <= 0L) return origen
+    val copia = LinkedHashMap<String, Long>(origen)
+    val previo: Long = copia[clave] ?: 0L
+    copia[clave] = previo + deltaSegundos
+    return copia
+}
+
+private fun extraerMapaTiempos(raw: Any?): Map<String, Long> {
+    val mapaRaw = raw as? Map<*, *> ?: return emptyMap()
+    val limpio = LinkedHashMap<String, Long>()
+    for ((k, v) in mapaRaw) {
+        val clave = k?.toString()?.trim().orEmpty()
+        val valor = (v as? Number)?.toLong() ?: 0L
+        if (clave.isNotEmpty() && valor > 0L) {
+            limpio[clave] = valor
+        }
+    }
+    return limpio
 }
 
 class MainActivity : ComponentActivity() {
@@ -296,26 +400,10 @@ private fun HeartIconCanvas(
         val h = size.height
         val path = Path().apply {
             moveTo(w * 0.50f, h * 0.83f)
-            cubicTo(
-                w * 0.15f, h * 0.59f,
-                w * 0.09f, h * 0.27f,
-                w * 0.30f, h * 0.21f
-            )
-            cubicTo(
-                w * 0.42f, h * 0.18f,
-                w * 0.48f, h * 0.27f,
-                w * 0.50f, h * 0.33f
-            )
-            cubicTo(
-                w * 0.52f, h * 0.27f,
-                w * 0.58f, h * 0.18f,
-                w * 0.70f, h * 0.21f
-            )
-            cubicTo(
-                w * 0.91f, h * 0.27f,
-                w * 0.85f, h * 0.59f,
-                w * 0.50f, h * 0.83f
-            )
+            cubicTo(w * 0.15f, h * 0.59f, w * 0.09f, h * 0.27f, w * 0.30f, h * 0.21f)
+            cubicTo(w * 0.42f, h * 0.18f, w * 0.48f, h * 0.27f, w * 0.50f, h * 0.33f)
+            cubicTo(w * 0.52f, h * 0.27f, w * 0.58f, h * 0.18f, w * 0.70f, h * 0.21f)
+            cubicTo(w * 0.91f, h * 0.27f, w * 0.85f, h * 0.59f, w * 0.50f, h * 0.83f)
             close()
         }
         if (filled) {
@@ -357,6 +445,40 @@ private fun SearchIconCanvas(
 }
 
 @Composable
+private fun StatsIconCanvas(
+    tint: Color,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 36.dp
+) {
+    Canvas(modifier = modifier.size(iconSize)) {
+        val sw = size.minDimension * 0.068f
+        val barWidth = size.width * 0.13f
+        val baseY = size.height * 0.82f
+
+        listOf(
+            Pair(size.width * 0.22f, size.height * 0.28f),
+            Pair(size.width * 0.44f, size.height * 0.52f),
+            Pair(size.width * 0.66f, size.height * 0.38f)
+        ).forEach { (x, hBar) ->
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(x, baseY - hBar),
+                size = Size(barWidth, hBar),
+                cornerRadius = CornerRadius(4f, 4f),
+                style = Stroke(width = sw)
+            )
+        }
+        drawLine(
+            color = tint,
+            start = Offset(size.width * 0.16f, baseY),
+            end = Offset(size.width * 0.84f, baseY),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
 private fun ExitIconCanvas(
     tint: Color,
     modifier: Modifier = Modifier,
@@ -389,6 +511,34 @@ private fun ExitIconCanvas(
         }
         drawPath(
             path = arrowPath,
+            color = tint,
+            style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+}
+
+@Composable
+private fun StepArrowIconCanvas(
+    forward: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 20.dp
+) {
+    Canvas(modifier = modifier.size(iconSize)) {
+        val sw = size.minDimension * 0.11f
+        val path = Path().apply {
+            if (forward) {
+                moveTo(size.width * 0.34f, size.height * 0.22f)
+                lineTo(size.width * 0.70f, size.height * 0.50f)
+                lineTo(size.width * 0.34f, size.height * 0.78f)
+            } else {
+                moveTo(size.width * 0.66f, size.height * 0.22f)
+                lineTo(size.width * 0.30f, size.height * 0.50f)
+                lineTo(size.width * 0.66f, size.height * 0.78f)
+            }
+        }
+        drawPath(
+            path = path,
             color = tint,
             style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
@@ -952,15 +1102,6 @@ private fun WorldMapEmissionCanvas(
     }
 }
 
-private fun validarNuevaContrasena(password: String, confirmPassword: String): String? {
-    if (password.length < 8) return "8+ chars"
-    if (!password.any { it.isUpperCase() }) return "A-Z"
-    if (!password.any { it.isLowerCase() }) return "a-z"
-    if (!password.any { it.isDigit() }) return "0-9"
-    if (password != confirmPassword) return "!="
-    return null
-}
-
 @Composable
 fun BeamApp(webClientId: String) {
     val context = LocalContext.current
@@ -1053,8 +1194,11 @@ fun MainEmisorasScreen(
     }
 
     var currentTab by remember { mutableStateOf(BeamTab.FAVORITOS) }
-    var emisoras by remember { mutableStateOf<List<Emisora>>(emptyList()) }
-    var favoritosIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var emisoras by remember { mutableStateOf(emptyList<Emisora>()) }
+    var favoritosIds by remember { mutableStateOf(emptySet<String>()) }
+    var tiempoTotalSegundos by remember { mutableStateOf(0L) }
+    var tiempoPorEmisora by remember { mutableStateOf(mapOf<String, Long>()) }
+    var tiempoPorDia by remember { mutableStateOf(mapOf<String, Long>()) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -1062,36 +1206,119 @@ fun MainEmisorasScreen(
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
+    var sessionStartRealtime by remember { mutableStateOf<Long?>(null) }
+    var tickEnVivo by remember { mutableStateOf(0L) }
+    var isResettingStats by remember { mutableStateOf(false) }
 
     var searchQuery by remember { mutableStateOf("") }
 
-    DisposableEffect(exoPlayer) {
-        val player = exoPlayer ?: return@DisposableEffect onDispose {}
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
+    LaunchedEffect(isPlaying, sessionStartRealtime, currentTab) {
+        if (isPlaying && sessionStartRealtime != null) {
+            while (true) {
+                tickEnVivo = ((SystemClock.elapsedRealtime() - sessionStartRealtime!!) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
             }
+        } else {
+            tickEnVivo = 0L
+        }
+    }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-            }
+    val emisorasFavoritas = remember(emisoras, favoritosIds) {
+        emisoras.filter { favoritosIds.contains(it.id) }
+    }
 
-            override fun onPlayerError(error: PlaybackException) {
-                isBuffering = false
-                playerError = error.errorCodeName
+    var onAnteriorFavoritaRef by remember { mutableStateOf({}) }
+    var onSiguienteFavoritaRef by remember { mutableStateOf({}) }
+
+    fun persistirTiempoEscuchado(onDone: (() -> Unit)? = null) {
+        val start = sessionStartRealtime
+        val activa = emisoraSeleccionada
+        sessionStartRealtime = if (isPlaying && activa != null) SystemClock.elapsedRealtime() else null
+        tickEnVivo = 0L
+
+        if (start == null || activa == null || activa.id.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+
+        val deltaSegundos: Long = ((SystemClock.elapsedRealtime() - start) / 1000L).coerceAtLeast(0L)
+        if (deltaSegundos <= 0L) {
+            onDone?.invoke()
+            return
+        }
+
+        val hoy = fechaHoyIso()
+        tiempoTotalSegundos = tiempoTotalSegundos + deltaSegundos
+        tiempoPorEmisora = acumularSegundoEnMapa(
+            origen = tiempoPorEmisora,
+            clave = activa.id,
+            deltaSegundos = deltaSegundos
+        )
+        tiempoPorDia = acumularSegundoEnMapa(
+            origen = tiempoPorDia,
+            clave = hoy,
+            deltaSegundos = deltaSegundos
+        )
+
+        val firestore = db
+        if (firestore == null) {
+            onDone?.invoke()
+            return
+        }
+
+        coroutineScope.launch {
+            try {
+                val updates: Map<String, Any> = mapOf(
+                    "tiempoTotalSegundos" to FieldValue.increment(deltaSegundos),
+                    "tiempoPorEmisora.${activa.id}" to FieldValue.increment(deltaSegundos),
+                    "tiempoPorDia.$hoy" to FieldValue.increment(deltaSegundos)
+                )
+                firestore.collection("usuarios")
+                    .document(user.uid)
+                    .set(updates, SetOptions.merge())
+                    .await()
+            } catch (_: Exception) {
+            } finally {
+                onDone?.invoke()
             }
         }
-        player.addListener(listener)
-        onDispose {
+    }
+
+    fun reiniciarEstadisticasUsuario() {
+        if (isResettingStats) return
+        if (isPlaying) {
+            persistirTiempoEscuchado()
+        }
+        sessionStartRealtime = if (isPlaying && emisoraSeleccionada != null) SystemClock.elapsedRealtime() else null
+        tickEnVivo = 0L
+        tiempoTotalSegundos = 0L
+        tiempoPorEmisora = emptyMap()
+        tiempoPorDia = emptyMap()
+
+        val firestore = db ?: return
+        isResettingStats = true
+        coroutineScope.launch {
             try {
-                player.removeListener(listener)
-                player.release()
+                val payload: Map<String, Any> = mapOf(
+                    "tiempoTotalSegundos" to 0L,
+                    "tiempoPorEmisora" to emptyMap<String, Long>(),
+                    "tiempoPorDia" to emptyMap<String, Long>()
+                )
+                firestore.collection("usuarios")
+                    .document(user.uid)
+                    .set(payload, SetOptions.merge())
+                    .await()
             } catch (_: Exception) {
+            } finally {
+                isResettingStats = false
             }
         }
     }
 
     fun reproducirEmisora(emisora: Emisora) {
+        if (isPlaying) {
+            persistirTiempoEscuchado()
+        }
         emisoraSeleccionada = emisora
         playerError = null
         val stream = emisora.urls.trim()
@@ -1102,12 +1329,98 @@ fun MainEmisorasScreen(
         val player = exoPlayer ?: return
         try {
             isBuffering = true
+            sessionStartRealtime = SystemClock.elapsedRealtime()
+            tickEnVivo = 0L
             player.setMediaItem(MediaItem.fromUri(stream))
             player.prepare()
             player.play()
         } catch (e: Exception) {
             isBuffering = false
+            sessionStartRealtime = null
+            tickEnVivo = 0L
             playerError = e.localizedMessage ?: "Error"
+        }
+    }
+
+    fun alternarFavorita(paso: Int) {
+        if (emisorasFavoritas.isEmpty()) return
+        val actualId = emisoraSeleccionada?.id
+        val idxActual = emisorasFavoritas.indexOfFirst { it.id == actualId }
+        val nextIdx = if (idxActual == -1) {
+            0
+        } else {
+            ((idxActual + paso) % emisorasFavoritas.size + emisorasFavoritas.size) % emisorasFavoritas.size
+        }
+        reproducirEmisora(emisorasFavoritas[nextIdx])
+    }
+
+    onAnteriorFavoritaRef = { alternarFavorita(-1) }
+    onSiguienteFavoritaRef = { alternarFavorita(1) }
+
+    DisposableEffect(exoPlayer) {
+        val player = exoPlayer ?: return@DisposableEffect onDispose {}
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (playing) {
+                    isPlaying = true
+                    if (sessionStartRealtime == null && emisoraSeleccionada != null) {
+                        sessionStartRealtime = SystemClock.elapsedRealtime()
+                    }
+                } else {
+                    if (isPlaying) {
+                        persistirTiempoEscuchado()
+                    }
+                    isPlaying = false
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+                    onSiguienteFavoritaRef()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (isPlaying) {
+                    persistirTiempoEscuchado()
+                }
+                isPlaying = false
+                isBuffering = false
+                playerError = error.errorCodeName
+            }
+        }
+        player.addListener(listener)
+
+        val beamMediaSession = try {
+            val launchIntent = Intent(context, MainActivity::class.java)
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            MediaSession.Builder(context, player)
+                .setSessionActivity(pendingIntent)
+                .build()
+        } catch (_: Exception) {
+            null
+        }
+
+        onDispose {
+            persistirTiempoEscuchado()
+            try {
+                beamMediaSession?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                player.removeListener(listener)
+                player.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1117,11 +1430,13 @@ fun MainEmisorasScreen(
         playerError = null
         try {
             if (player.isPlaying) {
+                persistirTiempoEscuchado()
                 player.pause()
             } else {
                 if (player.playbackState == Player.STATE_IDLE) {
                     reproducirEmisora(emisoraSeleccionada!!)
                 } else {
+                    sessionStartRealtime = SystemClock.elapsedRealtime()
                     player.play()
                 }
             }
@@ -1198,15 +1513,21 @@ fun MainEmisorasScreen(
                     if (rawList != null) {
                         favoritosIds = rawList.filterNotNull().map { it.toString() }.toSet()
                     }
+                    val totalRemote = docSnapshot.getLong("tiempoTotalSegundos")
+                    if (totalRemote != null && sessionStartRealtime == null && !isResettingStats) {
+                        tiempoTotalSegundos = totalRemote.coerceAtLeast(0L)
+                    }
+                    if (docSnapshot.contains("tiempoPorEmisora") && sessionStartRealtime == null && !isResettingStats) {
+                        tiempoPorEmisora = extraerMapaTiempos(docSnapshot.get("tiempoPorEmisora"))
+                    }
+                    if (docSnapshot.contains("tiempoPorDia") && sessionStartRealtime == null && !isResettingStats) {
+                        tiempoPorDia = extraerMapaTiempos(docSnapshot.get("tiempoPorDia"))
+                    }
                 }
             }
         onDispose {
             favReg.remove()
         }
-    }
-
-    val emisorasFavoritas = remember(emisoras, favoritosIds) {
-        emisoras.filter { favoritosIds.contains(it.id) }
     }
 
     val emisorasBuscadas = remember(emisoras, searchQuery) {
@@ -1229,6 +1550,79 @@ fun MainEmisorasScreen(
                 registroCompleto.contains(q)
             }
         }
+    }
+
+    val extraActivo: Long = if (isPlaying && emisoraSeleccionada != null) tickEnVivo else 0L
+    val idActiva: String? = if (isPlaying) emisoraSeleccionada?.id else null
+    val hoyIso = fechaHoyIso()
+
+    val tiempoTotalAlDia: Long = tiempoTotalSegundos + extraActivo
+
+    val mapaEmisorasAlDia: Map<String, Long> = remember(tiempoPorEmisora, idActiva, extraActivo) {
+        if (idActiva != null && extraActivo > 0L) {
+            acumularSegundoEnMapa(tiempoPorEmisora, idActiva, extraActivo)
+        } else {
+            tiempoPorEmisora
+        }
+    }
+
+    val mapaDiasAlDia: Map<String, Long> = remember(tiempoPorDia, hoyIso, extraActivo) {
+        if (extraActivo > 0L) {
+            acumularSegundoEnMapa(tiempoPorDia, hoyIso, extraActivo)
+        } else {
+            tiempoPorDia
+        }
+    }
+
+    val top10Emisoras: List<EmisoraStatItem> = remember(emisoras, mapaEmisorasAlDia) {
+        val porId: Map<String, Emisora> = emisoras.associateBy { it.id }
+        mapaEmisorasAlDia.entries
+            .filter { entry -> entry.value > 0L }
+            .sortedByDescending { entry -> entry.value }
+            .take(10)
+            .map { entry ->
+                val base = porId[entry.key] ?: Emisora(id = entry.key, nombre = entry.key)
+                EmisoraStatItem(emisora = base, segundos = entry.value)
+            }
+    }
+
+    val rankingPaises: List<EtiquetaStatItem> = remember(emisoras, mapaEmisorasAlDia) {
+        val porId: Map<String, Emisora> = emisoras.associateBy { it.id }
+        val acum = LinkedHashMap<String, Long>()
+        for ((idEmisora, seg) in mapaEmisorasAlDia) {
+            if (seg <= 0L) continue
+            val pais = porId[idEmisora]?.pais?.trim().orEmpty().ifBlank { "Sin país" }
+            acum[pais] = (acum[pais] ?: 0L) + seg
+        }
+        acum.entries
+            .sortedByDescending { it.value }
+            .map { EtiquetaStatItem(etiqueta = it.key, segundos = it.value) }
+    }
+
+    val rankingGeneros: List<EtiquetaStatItem> = remember(emisoras, mapaEmisorasAlDia) {
+        val porId: Map<String, Emisora> = emisoras.associateBy { it.id }
+        val acum = LinkedHashMap<String, Long>()
+        for ((idEmisora, seg) in mapaEmisorasAlDia) {
+            if (seg <= 0L) continue
+            val em = porId[idEmisora]
+            val genero = em?.genero?.trim().orEmpty()
+                .ifBlank { em?.categoria?.trim().orEmpty() }
+                .ifBlank { "General" }
+            acum[genero] = (acum[genero] ?: 0L) + seg
+        }
+        acum.entries
+            .sortedByDescending { it.value }
+            .map { EtiquetaStatItem(etiqueta = it.key, segundos = it.value) }
+    }
+
+    val segundosEnFavoritos: Long = remember(mapaEmisorasAlDia, favoritosIds) {
+        mapaEmisorasAlDia.entries
+            .filter { favoritosIds.contains(it.key) }
+            .sumOf { it.value }
+    }
+
+    val dias7: List<DiaStatItem> = remember(mapaDiasAlDia) {
+        ultimos7Dias(mapaDiasAlDia)
     }
 
     val coordsActivas = remember(emisoraSeleccionada) {
@@ -1258,7 +1652,7 @@ fun MainEmisorasScreen(
                 HeartIconCanvas(
                     filled = currentTab == BeamTab.FAVORITOS,
                     tint = if (currentTab == BeamTab.FAVORITOS) BeamActiveBlue else BeamSkyHalo,
-                    iconSize = 34.dp
+                    iconSize = 32.dp
                 )
             }
 
@@ -1268,7 +1662,22 @@ fun MainEmisorasScreen(
             ) {
                 SearchIconCanvas(
                     tint = if (currentTab == BeamTab.BUSCAR) Color.White else BeamSkyHalo,
-                    iconSize = 34.dp
+                    iconSize = 32.dp
+                )
+            }
+
+            TopNavPillButton(
+                active = currentTab == BeamTab.ESTADISTICAS,
+                onClick = {
+                    if (isPlaying) {
+                        persistirTiempoEscuchado()
+                    }
+                    currentTab = BeamTab.ESTADISTICAS
+                }
+            ) {
+                StatsIconCanvas(
+                    tint = if (currentTab == BeamTab.ESTADISTICAS) BeamActiveBlue else BeamSkyHalo,
+                    iconSize = 32.dp
                 )
             }
 
@@ -1279,30 +1688,37 @@ fun MainEmisorasScreen(
                         exoPlayer?.stop()
                     } catch (_: Exception) {
                     }
-                    onSignOut()
+                    persistirTiempoEscuchado {
+                        onSignOut()
+                    }
                 }
             ) {
                 ExitIconCanvas(
                     tint = BeamSkyHalo,
-                    iconSize = 34.dp
+                    iconSize = 32.dp
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        WorldMapPlayerCard(
-            emisora = emisoraSeleccionada,
-            dialTexto = dialActivo,
-            latitud = coordsActivas?.first,
-            longitud = coordsActivas?.second,
-            isPlaying = isPlaying,
-            isBuffering = isBuffering,
-            playerError = playerError,
-            onTogglePlayPause = { alternarPlayPause() }
-        )
+        if (currentTab != BeamTab.ESTADISTICAS) {
+            WorldMapPlayerCard(
+                emisora = emisoraSeleccionada,
+                dialTexto = dialActivo,
+                latitud = coordsActivas?.first,
+                longitud = coordsActivas?.second,
+                isPlaying = isPlaying,
+                isBuffering = isBuffering,
+                playerError = playerError,
+                hasMultipleFavorites = emisorasFavoritas.size > 1,
+                onPrevFavorite = { alternarFavorita(-1) },
+                onNextFavorite = { alternarFavorita(1) },
+                onTogglePlayPause = { alternarPlayPause() }
+            )
 
-        Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+        }
 
         when {
             isLoading -> {
@@ -1338,7 +1754,7 @@ fun MainEmisorasScreen(
                 )
             }
 
-            else -> {
+            currentTab == BeamTab.BUSCAR -> {
                 BuscarEmisorasView(
                     query = searchQuery,
                     onQueryChange = { searchQuery = it },
@@ -1349,6 +1765,595 @@ fun MainEmisorasScreen(
                     onSelectEmisora = { reproducirEmisora(it) },
                     onToggleFavorito = { toggleFavorito(it) }
                 )
+            }
+
+            else -> {
+                EstadisticasUsuarioView(
+                    tiempoTotalSegundos = tiempoTotalAlDia,
+                    segundosEnFavoritos = segundosEnFavoritos,
+                    dias7 = dias7,
+                    top10 = top10Emisoras,
+                    paises = rankingPaises,
+                    generos = rankingGeneros,
+                    emisoraActivaId = emisoraSeleccionada?.id,
+                    isPlaying = isPlaying,
+                    isResetting = isResettingStats,
+                    onReiniciarEstadisticas = { reiniciarEstadisticasUsuario() },
+                    onSelectEmisora = {
+                        reproducirEmisora(it)
+                        currentTab = BeamTab.FAVORITOS
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EstadisticasUsuarioView(
+    tiempoTotalSegundos: Long,
+    segundosEnFavoritos: Long,
+    dias7: List<DiaStatItem>,
+    top10: List<EmisoraStatItem>,
+    paises: List<EtiquetaStatItem>,
+    generos: List<EtiquetaStatItem>,
+    emisoraActivaId: String?,
+    isPlaying: Boolean,
+    isResetting: Boolean,
+    onReiniciarEstadisticas: () -> Unit,
+    onSelectEmisora: (Emisora) -> Unit
+) {
+    var confirmReset by remember { mutableStateOf(false) }
+    var selectedDiaIndex by remember(dias7) {
+        mutableStateOf(dias7.indices.maxByOrNull { dias7[it].segundos } ?: (dias7.size - 1).coerceAtLeast(0))
+    }
+
+    val diaPico = remember(dias7) {
+        dias7.maxByOrNull { it.segundos }
+    }
+    val diaSeleccionado = dias7.getOrNull(selectedDiaIndex) ?: diaPico
+    val maxDiaSegundos = remember(dias7) {
+        (dias7.maxOfOrNull { it.segundos } ?: 1L).coerceAtLeast(1L)
+    }
+    val pctFavoritos = remember(tiempoTotalSegundos, segundosEnFavoritos) {
+        if (tiempoTotalSegundos <= 0L) 0 else ((segundosEnFavoritos * 100L) / tiempoTotalSegundos).toInt().coerceIn(0, 100)
+    }
+    val maxEmisoraSegundos = remember(top10) {
+        (top10.maxOfOrNull { it.segundos } ?: 1L).coerceAtLeast(1L)
+    }
+    val maxPaisSegundos = remember(paises) {
+        (paises.maxOfOrNull { it.segundos } ?: 1L).coerceAtLeast(1L)
+    }
+    val maxGeneroSegundos = remember(generos) {
+        (generos.maxOfOrNull { it.segundos } ?: 1L).coerceAtLeast(1L)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 28.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Tu actividad",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+
+                if (isResetting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = BeamActiveBlue
+                    )
+                } else if (!confirmReset) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x16FFFFFF))
+                            .border(1.dp, Color(0x338CD3FF), RoundedCornerShape(10.dp))
+                            .clickable(enabled = tiempoTotalSegundos > 0L) {
+                                confirmReset = true
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Reiniciar",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (tiempoTotalSegundos > 0L) BeamSkyHalo else BeamSkyHalo.copy(alpha = 0.4f),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x28FF6B6B))
+                                .border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    confirmReset = false
+                                    onReiniciarEstadisticas()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Confirmar",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x14FFFFFF))
+                                .border(1.dp, Color(0x2E8CD3FF), RoundedCornerShape(10.dp))
+                                .clickable { confirmReset = false }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Cancelar",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = BeamSkyHalo
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x180099FF))
+                        .border(1.dp, Color(0x2E8CD3FF), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 11.dp)
+                ) {
+                    Text(
+                        text = formatearDuracionHms(tiempoTotalSegundos),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Total",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BeamSkyHalo
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x180099FF))
+                        .border(1.dp, Color(0x2E8CD3FF), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 11.dp)
+                ) {
+                    val picoTexto = if (diaPico != null && diaPico.segundos > 0L) {
+                        "${diaPico.etiquetaCorta} · ${formatearDuracionHms(diaPico.segundos)}"
+                    } else {
+                        "—"
+                    }
+                    Text(
+                        text = picoTexto,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = BeamActiveBlue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Día pico",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BeamSkyHalo
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(0.8f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x180099FF))
+                        .border(1.dp, Color(0x2E8CD3FF), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 10.dp, vertical = 11.dp)
+                ) {
+                    Text(
+                        text = "$pctFavoritos%",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Favs",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BeamSkyHalo
+                    )
+                }
+            }
+        }
+
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0x140099FF))
+                    .border(1.dp, Color(0x2E8CD3FF), RoundedCornerShape(18.dp))
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Tiempo por día",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    if (diaSeleccionado != null) {
+                        Text(
+                            text = "${diaSeleccionado.fechaIso} · ${formatearDuracionHms(diaSeleccionado.segundos)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BeamActiveBlue,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(116.dp)
+                        .pointerInput(dias7) {
+                            detectTapGestures { offset ->
+                                if (dias7.isEmpty()) return@detectTapGestures
+                                val barSlot = size.width / dias7.size.toFloat()
+                                val idx = (offset.x / barSlot).toInt().coerceIn(0, dias7.size - 1)
+                                selectedDiaIndex = idx
+                            }
+                        }
+                ) {
+                    if (dias7.isEmpty()) return@Canvas
+                    val n = dias7.size
+                    val slotWidth = size.width / n.toFloat()
+                    val barWidth = (slotWidth * 0.48f).coerceAtLeast(10f)
+                    val bottomPadding = 6f
+                    val maxBarHeight = (size.height - bottomPadding).coerceAtLeast(12f)
+
+                    drawLine(
+                        color = Color(0x248CD3FF),
+                        start = Offset(0f, size.height - 1f),
+                        end = Offset(size.width, size.height - 1f),
+                        strokeWidth = 1.5f
+                    )
+
+                    dias7.forEachIndexed { idx, dia ->
+                        val ratio = if (dia.segundos > 0L) {
+                            (dia.segundos.toFloat() / maxDiaSegundos.toFloat()).coerceIn(0.08f, 1f)
+                        } else {
+                            0.02f
+                        }
+                        val barH = maxBarHeight * ratio
+                        val left = idx * slotWidth + (slotWidth - barWidth) / 2f
+                        val top = size.height - bottomPadding - barH
+
+                        val esSeleccionado = idx == selectedDiaIndex
+                        val esPico = dia.segundos > 0L && dia.segundos == maxDiaSegundos
+                        val colorBarra = when {
+                            esSeleccionado -> BeamActiveBlue
+                            esPico -> BeamBlueBase
+                            dia.segundos > 0L -> BeamSkyHalo.copy(alpha = 0.55f)
+                            else -> Color(0x1C8CD3FF)
+                        }
+
+                        drawRoundRect(
+                            color = colorBarra,
+                            topLeft = Offset(left, top),
+                            size = Size(barWidth, barH),
+                            cornerRadius = CornerRadius(7f, 7f)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    dias7.forEachIndexed { idx, dia ->
+                        val esSeleccionado = idx == selectedDiaIndex
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { selectedDiaIndex = idx },
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = dia.etiquetaCorta,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (esSeleccionado) FontWeight.Bold else FontWeight.Normal,
+                                color = if (esSeleccionado) Color.White else BeamSkyHalo,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = formatearDuracionHms(dia.segundos),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (esSeleccionado) BeamActiveBlue else BeamSkyHalo.copy(alpha = 0.75f),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (paises.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0x0EFFFFFF))
+                        .border(1.dp, Color(0x1E8CD3FF), RoundedCornerShape(18.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Por país",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    paises.take(5).forEach { item ->
+                        val ratio = (item.segundos.toFloat() / maxPaisSegundos.toFloat()).coerceIn(0.08f, 1f)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = item.etiqueta,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = formatearDuracionHms(item.segundos),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BeamSkyHalo
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x1A8CD3FF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(ratio)
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(BeamTealAccent)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (generos.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0x0EFFFFFF))
+                        .border(1.dp, Color(0x1E8CD3FF), RoundedCornerShape(18.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Por género",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    generos.take(5).forEach { item ->
+                        val ratio = (item.segundos.toFloat() / maxGeneroSegundos.toFloat()).coerceIn(0.08f, 1f)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = item.etiqueta,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = formatearDuracionHms(item.segundos),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = BeamSkyHalo
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x1A8CD3FF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(ratio)
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(BeamBlueBase)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Top 10 emisoras",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+
+        if (top10.isEmpty()) {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "0s",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(top10, key = { _, item -> item.emisora.id }) { index, item ->
+                val esActiva = item.emisora.id == emisoraActivaId
+                val sonando = esActiva && isPlaying
+                val ratio = (item.segundos.toFloat() / maxEmisoraSegundos.toFloat()).coerceIn(0.08f, 1f)
+                val bgColor = when {
+                    sonando -> Color(0x300099FF)
+                    esActiva -> Color(0x220099FF)
+                    else -> Color(0x0EFFFFFF)
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(bgColor)
+                        .border(1.dp, Color(0x1E8CD3FF), RoundedCornerShape(16.dp))
+                        .clickable { onSelectEmisora(item.emisora) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "#${index + 1}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (index == 0) BeamActiveBlue else BeamSkyHalo,
+                            modifier = Modifier.width(28.dp)
+                        )
+                        EmisoraLogoAvatar(
+                            url = item.emisora.favicon,
+                            nombre = item.emisora.nombre,
+                            size = 38.dp
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.emisora.nombre,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val meta = listOf(
+                                item.emisora.pais.takeIf { it.isNotBlank() },
+                                item.emisora.genero.takeIf { it.isNotBlank() }
+                            ).filterNotNull().joinToString(" · ")
+                            if (meta.isNotBlank()) {
+                                Text(
+                                    text = meta,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = formatearDuracionHms(item.segundos),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (sonando) BeamActiveBlue else BeamSkyHalo,
+                            maxLines = 1
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1A8CD3FF))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(ratio)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        colors = listOf(BeamBlueBase, BeamActiveBlue)
+                                    )
+                                )
+                        )
+                    }
+                }
             }
         }
     }
@@ -1363,6 +2368,9 @@ private fun WorldMapPlayerCard(
     isPlaying: Boolean,
     isBuffering: Boolean,
     playerError: String?,
+    hasMultipleFavorites: Boolean,
+    onPrevFavorite: () -> Unit,
+    onNextFavorite: () -> Unit,
     onTogglePlayPause: () -> Unit
 ) {
     Box(
@@ -1442,10 +2450,10 @@ private fun WorldMapPlayerCard(
                     EmisoraLogoAvatar(
                         url = emisora?.favicon.orEmpty(),
                         nombre = emisora?.nombre.orEmpty(),
-                        size = 56.dp,
+                        size = 52.dp,
                         transparentBackdrop = true
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
                             text = emisora?.nombre ?: "—",
@@ -1469,22 +2477,54 @@ private fun WorldMapPlayerCard(
                     }
                 }
 
-                if (emisora != null) {
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .shadow(elevation = 6.dp, shape = CircleShape)
-                            .clip(CircleShape)
-                            .background(BeamBlueBase)
-                            .border(1.dp, BeamSkyHalo.copy(alpha = 0.45f), CircleShape)
-                            .clickable(onClick = onTogglePlayPause),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        PlayPauseIconCanvas(
-                            isPlaying = isPlaying,
-                            tint = Color.White
-                        )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasMultipleFavorites) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x28071A2B))
+                                .border(1.dp, Color(0x458CD3FF), CircleShape)
+                                .clickable(onClick = onPrevFavorite),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            StepArrowIconCanvas(forward = false, tint = BeamSkyHalo, iconSize = 18.dp)
+                        }
+                    }
+
+                    if (emisora != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .shadow(elevation = 6.dp, shape = CircleShape)
+                                .clip(CircleShape)
+                                .background(BeamBlueBase)
+                                .border(1.dp, BeamSkyHalo.copy(alpha = 0.45f), CircleShape)
+                                .clickable(onClick = onTogglePlayPause),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            PlayPauseIconCanvas(
+                                isPlaying = isPlaying,
+                                tint = Color.White
+                            )
+                        }
+                    }
+
+                    if (hasMultipleFavorites) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x28071A2B))
+                                .border(1.dp, Color(0x458CD3FF), CircleShape)
+                                .clickable(onClick = onNextFavorite),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            StepArrowIconCanvas(forward = true, tint = BeamSkyHalo, iconSize = 18.dp)
+                        }
                     }
                 }
             }
